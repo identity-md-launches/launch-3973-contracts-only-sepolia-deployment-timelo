@@ -18,10 +18,26 @@ abstract contract DropFixture is Test {
     event Funded(address indexed from, uint256 amount);
     event Swept(address indexed to, uint256 amount);
 
-    /// @dev The only leaf whose proof against the production root is known without the requester's tree:
-    /// the root itself, with an empty proof. See README, "Security notes".
     function _noProof() internal pure returns (bytes32[] memory) {
         return new bytes32[](0);
+    }
+
+    /// @dev The leaf of the entry `(index, account)`, written out here independently of the contract:
+    /// the OpenZeppelin StandardMerkleTree leaf of `["uint256", "address"]` values.
+    function _leaf(uint256 index, address account) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(index, account))));
+    }
+
+    function _leavesOf(uint256[] memory indexes, address[] memory accounts)
+        internal
+        pure
+        returns (bytes32[] memory leaves)
+    {
+        require(indexes.length == accounts.length, "entries mismatch");
+        leaves = new bytes32[](indexes.length);
+        for (uint256 i; i < indexes.length; ++i) {
+            leaves[i] = _leaf(indexes[i], accounts[i]);
+        }
     }
 
     /// @dev Deploys the production contract, then installs a copy of its runtime code in which every

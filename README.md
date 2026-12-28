@@ -4,9 +4,9 @@ Hour 01 of 24 of the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for c
 "Hour 01 — The Opening Bell: B > A in Latin, and the First Door Opens".
 
 One standalone Solidity 0.8.24 contract, `src/TimeLockMerkleDropH01.sol`. It is a non-token, time-locked
-Merkle claim vault: during a fixed 24-hour window, anyone who presents a leaf that proves against the
-baked-in Merkle root is recorded as the claimant of one index. A claim is a record and an event. It mints
-nothing, pays nothing and costs nothing beyond gas.
+Merkle claim vault: during a fixed 24-hour window, each account listed in the tree behind the baked-in
+Merkle root can record its claim once, at its own index, by presenting its leaf and proof. A claim is a
+record and an event. It mints nothing, pays nothing and costs nothing beyond gas.
 
 - No token (`totalSupply()` is always 0), no fees, no pause, no proxy, no upgrade, no `delegatecall`,
   no `selfdestruct`.
@@ -26,6 +26,7 @@ All of them are compile-time constants. There is nothing to configure at or afte
 | window | `86400` s | `EXPIRES_AT - UNLOCK_AT`, exactly 24 hours |
 | `MERKLE_ROOT` | `0xb63505643141017e44aaae2c90ac6a857adfed5f5f2f0fc8f10414237bb3cf96` | root every leaf must prove against |
 | `OWNER` | `0x293a101C65A367263141E0F354f1c6fCD190CEf3` | the launch's owner, the only caller of `sweepAfterExpiry` |
+| leaf encoding | `keccak256(bytes.concat(keccak256(abi.encode(uint256 index, address account))))` | the leaf `claim` requires for `(index, msg.sender)`; see "Leaf encoding" |
 
 | Launch fact | Value |
 | --- | --- |
@@ -47,14 +48,19 @@ Views
 - `claimRecord(uint256 index)` returns `(address claimant, bytes32 leaf, uint64 claimedAt)`, all zero for an
   index that was not claimed.
 - `verifyLeaf(bytes32 leaf, bytes32[] proof)` returns OpenZeppelin's
-  `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` (sorted-pair keccak256).
+  `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` (sorted-pair keccak256). It is plain Merkle membership and
+  nothing more: it is also true for values `claim` refuses (the root with an empty proof, an inner node
+  with the rest of its path, another account's leaf). Do not use it to decide whether a claim will succeed.
+- `leafOf(uint256 index, address account)` returns the leaf of the entry `(index, account)`,
+  `keccak256(bytes.concat(keccak256(abi.encode(index, account))))`.
 
 `claim(uint256 index, bytes32 leaf, bytes32[] proof)` checks, in this order:
 
 1. `block.timestamp < UNLOCK_AT` reverts `NotYetUnlocked()`.
 2. `block.timestamp >= EXPIRES_AT` reverts `DropExpired()`.
 3. `index` already claimed reverts `AlreadyClaimed()`.
-4. `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` false reverts `InvalidProof()`.
+4. `leaf != leafOf(index, msg.sender)` reverts `InvalidProof()`.
+5. `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` false reverts `InvalidProof()`.
 
 It then sets the bit for `index`, stores `msg.sender`, `leaf` and `uint64(block.timestamp)`, and emits
 `DropClaimed(uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt)`.
@@ -72,6 +78,13 @@ and can be called again for ETH that arrives later.
 
 These are the points where the brief left a choice or where two of its requirements had to be reconciled.
 
+- **The leaf encoding (decided in the revision, see "Leaf encoding").** What was open: the brief gives the
+  root and `claim(index, leaf, proof)` but not how a leaf is built, and the requester could not be asked.
+  What was chosen: `claim` requires `leaf == leafOf(index, msg.sender)`, the OpenZeppelin
+  StandardMerkleTree leaf of `(uint256 index, address account)`. Why: the brief names OpenZeppelin's
+  `MerkleProof`, this is the leaf format of OpenZeppelin's own tree library, the vault has no amount to put
+  in a leaf, and it is the encoding the independent review named as the fix. The price of the choice is
+  stated under "Operational responsibilities": a root built any other way accepts no claim.
 - **The owner is a constant.** The brief asks for zero constructor arguments and for a sweep "callable only
   by owner". The launch deploys through a factory, so `msg.sender` in the constructor is the factory and
   must not become the owner. The launch's owner, `0x293a101C65A367263141E0F354f1c6fCD190CEf3`, is therefore
@@ -81,9 +94,11 @@ These are the points where the brief left a choice or where two of its requireme
   plain `receive()` is provided. ETH sent to the contract is not paid to claimants and cannot be refunded
   on chain: it stays until the owner sweeps it after `EXPIRES_AT`.
 - **The leaf is stored with the claim.** `claimRecord` returns it, so the record keeps it (one extra slot).
+- **`claim` keeps its three arguments.** With the leaf bound to `(index, msg.sender)` the `leaf` argument
+  is redundant, but the brief fixes the signature, so it stays and must match.
 - **Timestamps are `uint64`.** `UNLOCK_AT`, `EXPIRES_AT` and `claimedAt` are `uint64`; the ABI encoding is
   the same 32-byte word as `uint256`.
-- **Additions that the brief does not name:** `name()`, `owner()`, `OWNER()`, the `Funded` and `Swept`
+- **Additions that the brief does not name:** `name()`, `owner()`, `OWNER()`, `leafOf()`, the `Funded` and `Swept`
   events and the errors `NotOwner`, `NotExpired`, `InvalidRecipient` and `SweepFailed`. None of them adds a
   power.
 - **Errors take no arguments**, so their selectors are the plain `NotYetUnlocked()`, `DropExpired()`,
@@ -92,32 +107,56 @@ These are the points where the brief left a choice or where two of its requireme
   timestamp is set by its proposer within the protocol's rules, so "the first second" means the first block
   whose timestamp is at or after the boundary.
 
+## Leaf encoding
+
+The tree behind `MERKLE_ROOT` must be an OpenZeppelin StandardMerkleTree whose entries are
+`(uint256 index, address account)`: one entry per participant, each with its own index.
+
+```
+leaf = keccak256(bytes.concat(keccak256(abi.encode(uint256 index, address account))))
+node = keccak256(sorted pair of children)        // OpenZeppelin MerkleProof / Hashes.commutativeKeccak256
+```
+
+With the npm package `@openzeppelin/merkle-tree`:
+
+```js
+import { StandardMerkleTree } from "@openzeppelin/merkle-tree";
+const tree = StandardMerkleTree.of(
+  [["0", "0x1111111111111111111111111111111111111111"], ["1", "0x2222222222222222222222222222222222222222"]],
+  ["uint256", "address"],
+);
+tree.root;                      // must equal MERKLE_ROOT
+for (const [i, v] of tree.entries()) {
+  // participant v[1] calls claim(v[0], tree.leafHash(v), tree.getProof(i))
+}
+```
+
+`test_openZeppelinStandardMerkleTreeVector` claims every entry of a tree produced by that package (version
+1.0.8), so the contract and the library agree byte for byte. `leafOf(index, account)` gives the same leaf
+on chain.
+
 ## Security notes
 
 Read these before building anything that consumes claim records.
 
-1. **The leaf is supplied by the caller and is not bound on chain to `index` or to `msg.sender`.** This is
-   the interface the brief specifies, and the contract cannot do better without knowing how the leaves
-   behind `MERKLE_ROOT` were built, which the brief does not state. The consequences:
-   - A valid `(leaf, proof)` pair can be recorded under any free index, and under several indexes.
-   - A pending claim is visible in the mempool; anyone can copy its leaf and proof and send them first,
-     under the same index or another one.
-   - `MerkleProof.verify` accepts the root itself with an empty proof (`verifyLeaf(MERKLE_ROOT, [])` is
-     true) and any inner node of the tree with the rest of its path. Inner nodes become public as soon as
-     one proof is published. So from `UNLOCK_AT` anyone can occupy an index without knowing a real leaf.
-   - Nothing of value moves on a claim, so the effect is limited to the claim records: an index can be
-     taken by someone the tree did not intend, and a real claimant then has to use another free index.
+1. **A claim is bound on chain to its index and its caller.** `claim` accepts `leaf` only when it equals
+   `leafOf(index, msg.sender)` and proves against `MERKLE_ROOT`. Consequences:
+   - The public root with an empty proof and any inner node with the rest of its path are refused: neither
+     is the double hash of an `(index, account)` entry. An address the tree does not list cannot take an
+     index.
+   - A pending claim copied from the mempool is refused for any other sender, and a leaf read from someone
+     else's published proof is useless to anyone but its own account.
+   - A leaf cannot be replayed at another index. Each entry is recorded at most once, at its own index, by
+     its own account; `AlreadyClaimed` then closes it.
+   - So `claimRecord(index).claimant` and `DropClaimed.claimant` are always an account the tree lists for
+     that index.
+   - `verifyLeaf` is deliberately left as the plain `MerkleProof.verify` the brief names. It returns true
+     for the root, inner nodes and other accounts' leaves; only `claim` decides what is recorded.
+   - The leaf carries no chain id, contract address or hour. If the owner reuses one tree for several
+     hourly contracts, an entry is claimable once in each of them, which is what reusing a tree means.
 
-   What this means in practice: **treat a record as genuine only after checking its `leaf` off chain.**
-   `DropClaimed` and `claimRecord` both carry the leaf for that purpose. A reader should accept a record
-   only if its leaf is one of the published leaves, and, where the leaf preimage commits to an index or an
-   account, only if those match the record's `index` and `claimant`. Records whose leaf is the root or an
-   inner node are not claims by a listed participant. If rewards are handed out off chain, key them on the
-   leaf, not on the index, and count each leaf once.
-
-   The tests named `test_documented_*` pin this behaviour down so that it is not mistaken for an accident.
-   If the requester wants it closed on chain, the fix is to compute the leaf in `claim` from `index` and
-   `msg.sender` with the same encoding the tree used; that needs the encoding and a new brief.
+   The tests `test_rootAndInnerNodesAreRejected` and `test_copiedReplayedAndSiblingLeavesAreRejected` replay
+   the review's two findings step by step and assert every forged call reverts `InvalidProof()`.
 2. **Owner key.** `OWNER` is fixed. If its key is lost, ETH in the contract can never be swept. If it is
    compromised, the attacker can sweep after expiry. Nothing else depends on the owner: claims do not.
 3. **Sweep recipient.** The owner chooses `to` on every call. A recipient that reverts makes that call
@@ -132,18 +171,24 @@ There is no "after launch" configuration: no setter exists and nothing has to be
 
 The owner (`0x293a101C65A367263141E0F354f1c6fCD190CEf3`):
 
-- Holds the leaves and proofs behind `MERKLE_ROOT`, publishes them (or hands each participant theirs) with
-  the leaf encoding, and tells participants which index to use. The contract cannot be given a new root:
-  a wrong root means a new deployment.
+- **Before deployment, confirms that `MERKLE_ROOT` is the root of a StandardMerkleTree over
+  `(uint256 index, address account)` entries** (see "Leaf encoding"), for example by rebuilding the tree
+  with the snippet above and comparing roots. The brief gave the root without its entries, so this
+  repository could not check it. If the root was built with any other leaf format, no claim can ever
+  succeed on this contract and nothing can be changed after deployment: rebuild the tree in this format
+  and put its root in the `MERKLE_ROOT` constant before the launch deploys.
+- Holds the entries and proofs behind `MERKLE_ROOT` and publishes them (or hands each participant their
+  index, leaf and proof). The contract cannot be given a new root: a wrong root means a new deployment.
 - Makes sure the contract is live before `UNLOCK_AT` (2026-12-30T18:00:00Z). It deploys at any time
   without reverting, but a deployment after `EXPIRES_AT` can never accept a claim.
-- Validates claim records off chain as described in "Security notes" before acting on them.
 - After `EXPIRES_AT`, calls `sweepAfterExpiry(to)` if the contract holds ETH.
 - Keeps the owner key safe; there is no transfer of ownership.
 
 Participants:
 
 - Claim between `UNLOCK_AT` and `EXPIRES_AT - 1` inclusive. There is no extension and no late claim.
+- Claim from the account the tree lists, with that entry's index, leaf and proof. Another account cannot
+  claim on their behalf.
 - Should not send ETH to the contract: it is not returned.
 
 The deployer (IMD's launch, not this repository): deploys the creation bytecode as built, with no
@@ -155,8 +200,8 @@ constructor arguments, and verifies the source on the explorer with the compiler
 foundry.toml                               solc 0.8.24, optimizer 200, cancun, bytecode_hash none
 remappings.txt
 src/TimeLockMerkleDropH01.sol              the contract
-test/TimeLockMerkleDropH01.t.sol           unit, fuzz and vm.warp tests on the production contract
-test/TimeLockMerkleDropH01.Tree.t.sol      real multi-leaf Merkle proofs
+test/TimeLockMerkleDropH01.t.sol           unit, fuzz and vm.warp tests
+test/TimeLockMerkleDropH01.Tree.t.sol      multi-leaf trees, an OpenZeppelin-built tree, the review's findings
 test/TimeLockMerkleDropH01.Invariant.t.sol stateful invariants
 test/utils/                                shared fixture and a test-only Merkle tree builder
 lib/forge-std                              forge-std v1.10.0, vendored as plain files
@@ -185,31 +230,53 @@ What the tests prove:
 | Claim reverts at `UNLOCK_AT - 1` | `test_claimRevertsOneSecondBeforeUnlock`, `testFuzz_claimRevertsBeforeUnlock`, `test_realProofTimeBoundaries` |
 | Valid claim at `UNLOCK_AT` | `test_claimSucceedsExactlyAtUnlock`, `test_everyLeafClaimsWithItsProofAtUnlock` |
 | Valid claim at `EXPIRES_AT - 1` | `test_claimSucceedsOneSecondBeforeExpiry`, `test_realProofTimeBoundaries` |
-| Duplicate claim reverts | `test_duplicateClaimReverts`, `testFuzz_bitmapIsolatesIndexes`, `testFuzz_randomTree` |
+| Duplicate claim reverts | `test_duplicateClaimReverts`, `test_claimedLeafCannotBeReusedAtAnotherIndex`, `testFuzz_bitmapIsolatesIndexes`, `testFuzz_randomTree` |
 | Claim reverts at `EXPIRES_AT` | `test_claimRevertsExactlyAtExpiry`, `testFuzz_claimRevertsAtOrAfterExpiry` |
 | Sweep gating | `test_sweepRevertsForOwnerOneSecondBeforeExpiry`, `test_sweepSucceedsForOwnerExactlyAtExpiry`, `test_sweepRevertsForNonOwnerBeforeAndAfterExpiry`, `testFuzz_sweepRevertsForAnyNonOwner`, `testFuzz_sweepTimeGate` |
 | Sweep cannot be re-entered | `test_sweepCannotBeReentered` |
-| Invalid proofs revert | `test_invalidProofReverts`, `test_wrongProofsRevert`, `testFuzz_tamperedProofReverts`, `testFuzz_tamperedLeafReverts`, `testFuzz_claimFollowsMerkleProofVerify` |
+| Invalid proofs revert | `test_invalidProofReverts`, `test_wrongProofsRevert`, `testFuzz_tamperedProofReverts`, `testFuzz_tamperedLeafReverts`, `testFuzz_claimNeedsTheCallersLeafAndAProof`, `testFuzz_ownLeafWithoutAValidProofReverts` |
+| The root and inner nodes are refused | `test_productionRejectsTheRootAsALeaf`, `testFuzz_productionRejectsTheRootAsALeaf`, `test_rootAndInnerNodesAreRejected`, `test_singleEntryTree`, `invariant_nothingForgedIsEverRecorded` |
+| A leaf is bound to its index and account | `test_copiedReplayedAndSiblingLeavesAreRejected`, `testFuzz_onlyTheListedAccountClaimsItsIndex`, `invariant_claimsAreWindowedBoundAndImmutable` |
+| Leaf encoding is OpenZeppelin's | `test_openZeppelinStandardMerkleTreeVector`, `testFuzz_leafOfIsTheStandardDoubleHash` |
 | Constructor never reverts on time | `test_constructorNeverRevertsAtBoundaryTimestamps`, `testFuzz_constructorNeverRevertsOnTimestamp` |
 | Packed bitmap | `test_bitmapWordBoundaries`, `testFuzz_manyClaimsInOneWord` |
-| ETH conservation, claims only in the window, records never change | the three `invariant_*` tests |
+| ETH conservation, claims only in the window, records never change, nothing forged is recorded | the four `invariant_*` tests |
 | Runtime size and no `DELEGATECALL`, `CALLCODE`, `SELFDESTRUCT` | `test_runtimeIsBoundedAndHasNoEscapeOpcodes` |
 
-How valid claims are tested without the requester's tree. The preimages of `MERKLE_ROOT` are not part of
-the brief, so two techniques are used:
+How valid claims are tested without the requester's tree. The entries behind `MERKLE_ROOT` are not part
+of the brief, so no claim can succeed on the production contract in a test. Two things are done:
 
-- On the production contract, the one proof that is known for any root: the root as its own leaf with an
-  empty proof (see "Security notes", item 1). The time lock, bitmap, records, events and sweep are tested
-  this way against the exact bytecode the launch deploys.
-- For real multi-leaf proofs, `test/utils/DropFixture.sol` takes the production runtime bytecode, replaces
-  the 32 bytes of the root with the root of a tree built in the test, and installs the result with
-  `vm.etch`. `test_twinIsTheProductionCodeWithAnotherRoot` checks that nothing else differs.
+- The production contract (`new TimeLockMerkleDropH01()`) is used for everything that needs no successful
+  claim: parameters, the constructor, the window, the time-lock reverts, the sweep, the bytecode checks,
+  and the proof that it refuses the root as a leaf and every random leaf and proof.
+- Every successful claim runs on a twin: `test/utils/DropFixture.sol` takes the production runtime
+  bytecode, replaces the 32 bytes of the root with the root of a tree built in the test, and installs the
+  result with `vm.etch`. `test_twinIsTheProductionCodeWithAnotherRoot` checks that nothing else differs.
+  The invariant suite drives a 24-entry twin with honest claims and with forged ones (root, inner node,
+  copied leaf, replayed leaf).
+
+## Revision history
+
+The first version checked only `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` on a caller-supplied leaf.
+An independent review reported two defects, both reproduced:
+
+- `claim` accepted the public root with an empty proof and any inner node, so an address with no leaf could
+  be recorded as a claimant.
+- A real leaf was bound to neither index nor caller: it could be copied from the mempool and recorded
+  under any number of indexes.
+
+Both are closed by one change in `claim`: `leaf` must equal `leafOf(index, msg.sender)`. The signature,
+the four errors and their order are unchanged, and `verifyLeaf` is still the plain `MerkleProof.verify`.
+The encoding was the requester's to name and could not be asked for, so it was decided here; see
+"Assumptions and decisions" and the owner's first responsibility.
 
 ## Open items
 
 - Independent adversarial review before anyone relies on the records. Slither and Mythril were not
   available on the build machine and were not run; `forge build`, `forge test` (unit, fuzz, invariant) and
   `forge fmt --check` were.
-- The leaf encoding and the leaf set behind `MERKLE_ROOT` are the requester's and are not in this
-  repository. No test here uses a real leaf of the production tree.
+- The entries behind `MERKLE_ROOT` are the requester's and are not in this repository, so it is unverified
+  that the root was built with the leaf encoding this contract requires. The owner must confirm it before
+  the launch deploys (see "Operational responsibilities"). No test here uses a real leaf of the production
+  tree.
 - Explorer verification and the deployment itself belong to the launch.

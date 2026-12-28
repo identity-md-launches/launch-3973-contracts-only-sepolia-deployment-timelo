@@ -15,9 +15,10 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// revert because of the time it happens at. The only privileged function is `sweepAfterExpiry`, which lets
 /// `OWNER` move whatever native ETH the contract holds once the drop has expired.
 ///
-/// IMPORTANT: as specified, the caller supplies `leaf` itself and the contract only checks that it proves
-/// against `MERKLE_ROOT`. The leaf is NOT derived on chain from `index` or `msg.sender`. See the README
-/// section "Security notes" for what that means for anyone reading claim records.
+/// IMPORTANT: the caller supplies `leaf`, and `claim` accepts it only when it is the leaf of the caller's own
+/// entry, `leafOf(index, msg.sender)`, and proves against `MERKLE_ROOT`. The tree behind `MERKLE_ROOT` must
+/// therefore be an OpenZeppelin StandardMerkleTree over `(uint256 index, address account)` entries. See the
+/// README sections "Leaf encoding" and "Security notes".
 contract TimeLockMerkleDropH01 is ReentrancyGuard {
     /*//////////////////////////////////////////////////////////////
                                CONSTANTS
@@ -77,7 +78,7 @@ contract TimeLockMerkleDropH01 is ReentrancyGuard {
     error DropExpired();
     /// @notice `index` already has a claim.
     error AlreadyClaimed();
-    /// @notice `leaf` and `proof` do not prove against `MERKLE_ROOT`.
+    /// @notice `leaf` is not `leafOf(index, msg.sender)`, or `leaf` and `proof` do not prove against `MERKLE_ROOT`.
     error InvalidProof();
     /// @notice The caller is not `OWNER`.
     error NotOwner();
@@ -128,7 +129,18 @@ contract TimeLockMerkleDropH01 is ReentrancyGuard {
         return (record.claimant, record.leaf, record.claimedAt);
     }
 
+    /// @notice The leaf of the entry `(index, account)`: the only leaf `claim` accepts from `account` at `index`.
+    /// @dev The OpenZeppelin StandardMerkleTree leaf of `["uint256", "address"]` values: the keccak256 of the
+    /// keccak256 of `abi.encode(index, account)`. The double hash of a 64-byte preimage cannot collide with an
+    /// inner node of the tree, which is the single hash of 64 bytes.
+    function leafOf(uint256 index, address account) public pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(index, account))));
+    }
+
     /// @notice Whether `leaf` with `proof` proves against `MERKLE_ROOT` (sorted-pair keccak256, as OpenZeppelin).
+    /// @dev Plain Merkle membership and nothing more. It is also true for values `claim` rejects: the root
+    /// with an empty proof, an inner node with the rest of its path, and another account's leaf. Whether a
+    /// claim is accepted is decided by `claim`, which also requires `leaf == leafOf(index, msg.sender)`.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
@@ -137,8 +149,13 @@ contract TimeLockMerkleDropH01 is ReentrancyGuard {
                                  CLAIM
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Records the caller as the claimant of `index` with a leaf that proves against `MERKLE_ROOT`.
+    /// @notice Records the caller as the claimant of `index` with the caller's own leaf, proven against
+    /// `MERKLE_ROOT`.
     /// @dev Checks run in this order: `NotYetUnlocked`, `DropExpired`, `AlreadyClaimed`, `InvalidProof`.
+    /// `InvalidProof` covers both a `leaf` that is not `leafOf(index, msg.sender)` and a proof that
+    /// `MerkleProof.verify` refuses. Binding the leaf to the index and the caller means the root, an inner
+    /// node, a leaf copied from someone else's transaction and a leaf replayed at another index are all
+    /// refused, and each entry of the tree can be claimed once, at its own index, by its own account.
     /// No ETH or token moves and no external call is made.
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
@@ -148,6 +165,7 @@ contract TimeLockMerkleDropH01 is ReentrancyGuard {
         uint256 mask = uint256(1) << (index & 0xff);
         uint256 word = _claimedBitMap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
+        if (leaf != leafOf(index, msg.sender)) revert InvalidProof();
         if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         // Cannot truncate: the window closes at EXPIRES_AT, which fits in 64 bits.
