@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH01",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "Contracts-only Sepolia deployment of TimeLockMerkleDropH01 (TLMD01), Hour 01 of 24 of the Secret Santa (#simsanta) Time-Lock Merkle Drop for cee.wtf: Hour 01 - The Opening Bell: B > A in Latin, and the First Door Opens. Standalone Solidity 0.8.24 non-token claim vault with totalSupply() = 0, no fees, no pause and no upgrade path. The nonpayable zero-argument constructor has no timestamp restriction. Constants: DROP_HOUR = 1; UNLOCK_AT = 1798653600 (2026-12-30T18:00:00Z, inclusive); EXPIRES_AT = 1798740000 (2026-12-31T18:00:00Z, exclusive for claims); MERKLE_ROOT = 0xb63505643141017e44aaae2c90ac6a857adfed5f5f2f0fc8f10414237bb3cf96. The claim window is exactly 86400 seconds. OWNER is fixed in the accepted source to 0x293a101c65a367263141e0f354f1c6fcd190cef3, not the deploying factory. Its only privileged operation is ReentrancyGuard-protected sweepAfterExpiry(address payable to), available at or after EXPIRES_AT for optional native ETH received later. Claims verify caller-supplied leaves with OpenZeppelin MerkleProof, track claimed indices in a packed bitmap, store claimant, leaf and uint64 timestamp, and emit DropClaimed. Leaves are not bound on chain to an index or caller. Deployment requires no ETH funding or initialization calls."
+}
