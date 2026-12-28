@@ -1,15 +1,16 @@
 # TimeLockMerkleDropH01 test coverage
 
 The original unit, Merkle-tree, and invariant suites are retained. The additional
-suites exercise the deployed production contract without replacing its root or
-changing its storage. All dependencies are already vendored in `lib/`; no RPC,
+suites use the production contract for funding, sweeping and deployment, and the
+production runtime code with a test tree's root for claims (see "Claims" below).
+No test writes contract storage directly. All dependencies are already vendored in `lib/`; no RPC,
 network, environment reads, or FFI is needed.
 
 | Suite | Additional properties |
 | --- | --- |
-| `TimeLockMerkleDropH01.WalletGas.t.sol` | The supplied `WalletGas` estimator compares return data and events at the least successful gas allowance and with gas to spare. Sweeps cover EOA recipients, recipients that write storage and emit events, zero balances, rejection followed by retry, and later deposits. Claims cover empty and populated bitmap words. Funding covers native value and its event. |
-| `TimeLockMerkleDropH01.CustodyInvariant.t.sol` | Eight handler actions randomly interleave valid, invalid, and duplicate claims; normal and forced deposits; owner and stranger sweeps; and forward time jumps. The campaign runs 256 sequences of 128 actions. |
-| `TimeLockMerkleDropH01.Edges.t.sol` | Fuzz every bit of a full bitmap word, neighboring words, failed-proof recovery, and atomic rollback when a batch's second claim fails. Unit cases cover bubbling reentrancy with retry, attached ETH on a nonpayable sweep, and timestamps beyond `uint64`. |
+| `TimeLockMerkleDropH01.WalletGas.t.sol` | The supplied `WalletGas` estimator compares return data and events at the least successful gas allowance and with gas to spare. Sweeps cover EOA recipients, recipients that write storage and emit events, zero balances, rejection followed by retry, and later deposits. Claims cover empty and populated bitmap words, each with a real proof. Funding covers native value and its event. |
+| `TimeLockMerkleDropH01.CustodyInvariant.t.sol` | Eight handler actions randomly interleave valid, invalid (six kinds of forgery), and duplicate claims; normal and forced deposits; owner and stranger sweeps; and forward time jumps. The campaign runs 256 sequences of 128 actions. |
+| `TimeLockMerkleDropH01.Edges.t.sol` | Fuzz every bit of a full bitmap word with a different account per index, neighboring words, failed-proof recovery, and atomic rollback when a batch's second claim fails. Unit cases cover bubbling reentrancy with retry, attached ETH on a nonpayable sweep, and timestamps beyond `uint64`. |
 
 The custody model derives expected claims from successful inputs, never from the
 vault's own bitmap. Every invariant check compares both claimed and untouched
@@ -34,19 +35,36 @@ Property selection used the five supplied discovery perspectives:
 
 | Perspective | Application and source basis |
 | --- | --- |
-| Conservation | Native ETH only enters through funding or forced transfers and only leaves through authorized post-expiry sweeps (`src/TimeLockMerkleDropH01.sol:168` and `:175`). Track independent inflows and recipient outflows. |
-| Round trips and rounding | No shares, conversions, or depositor withdrawals exist. Test repeated funding/sweep cycles and full-balance payouts instead. Claim timestamps cannot truncate inside the specified window (`:144` through `:155`). |
-| State transitions | Claim bits and records are permanent; other bits remain untouched (`:147` through `:157`). Expiry is terminal under forward-moving time (`:117`, `:145`). |
-| Access and liveness | Unauthorized, early, invalid-recipient, and rejected sweeps revert; rejected calls must not prevent a later permitted sweep (`:175` through `:186`). |
-| Protocol type | This is a timed record vault, not an ERC token or share vault. Supply remains zero and claims neither pay rewards nor move custody (`:106`, `:143`). |
+| Conservation | Native ETH only enters through funding or forced transfers and only leaves through authorized post-expiry sweeps (`src/TimeLockMerkleDropH01.sol:187` and `:193`). Track independent inflows and recipient outflows. |
+| Round trips and rounding | No shares, conversions, or depositor withdrawals exist. Test repeated funding/sweep cycles and full-balance payouts instead. Claim timestamps cannot truncate inside the specified window (`:161` through `:173`). |
+| State transitions | Claim bits and records are permanent; other bits remain untouched (`:166` through `:175`). Only the account listed for an index can take it (`:168`). Expiry is terminal under forward-moving time (`:117`, `:162`). |
+| Access and liveness | Unauthorized, early, invalid-recipient, and rejected sweeps revert; rejected calls must not prevent a later permitted sweep (`:193` through `:204`). |
+| Protocol type | This is a timed record vault, not an ERC token or share vault. Supply remains zero and claims neither pay rewards nor move custody (`:107`, `:160`). |
 
 These are specification-backed properties. No ERC-20 or ERC-4626 accounting rules
-are assumed. The production tree's leaf set and leaf encoding are not provided.
-As in the existing production tests, successful claims use the supplied root with
-an empty proof, a valid input under the explicitly requested OpenZeppelin verifier.
-This verifies the production time gates, records, events, and bitmap; it does not
-claim to validate the requester's unpublished allocation data. The retained tree
-suite separately tests generated trees with a clearly labeled root substitution.
+are assumed.
+
+## Claims
+
+`claim` accepts a leaf only when it is `leafOf(index, msg.sender)` and proves against
+`MERKLE_ROOT`. The entries behind the production root are not published, so no test can
+make a claim succeed on the unmodified contract. Each claim test instead builds a tree of
+its own entries and uses `DropFixture._deployTwin`: the production runtime code with only
+the 32-byte root replaced. Expected leaves come from the fixture's `_leaf`, not from the
+contract's `leafOf`.
+
+The custody handler's forgeries each change one thing in an otherwise acceptable claim: a
+zero leaf, the caller's own leaf without its proof, an entry copied by somebody else,
+somebody else's own unlisted leaf, a real entry replayed at another index, and the public
+root with an empty proof. While the window is open and the index is free, each must return
+`InvalidProof`.
+
+**Not covered:** whether the production `MERKLE_ROOT` was built with the leaf encoding
+that `leafOf` requires. If it was not, every claim on the deployed contract reverts, and
+these tests would still pass. Only the holder of the entries can check this, by rebuilding
+the tree and comparing roots before deployment.
+
+## Running
 
 Run the complete offline checks with the verifier's seed:
 

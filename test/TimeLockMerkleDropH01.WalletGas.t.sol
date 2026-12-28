@@ -3,6 +3,7 @@ pragma solidity 0.8.24;
 
 import {TimeLockMerkleDropH01} from "src/TimeLockMerkleDropH01.sol";
 import {DropFixture} from "./utils/DropFixture.sol";
+import {MerkleTreeLib} from "./utils/MerkleTreeLib.sol";
 import {WalletGas} from "./utils/WalletGas.sol";
 
 contract SweepGasReceiver {
@@ -24,7 +25,8 @@ contract SweepGasRefuser {
     }
 }
 
-/// @notice Apply the supplied estimator to the real, unmodified deployment bytecode.
+/// @notice Apply the supplied estimator to the real deployment bytecode. Only the claim case, which needs an
+/// entry nobody has published, uses the fixture's copy with the root of a tree built here.
 contract TimeLockMerkleDropH01WalletGasTest is WalletGas, DropFixture {
     TimeLockMerkleDropH01 internal drop;
     address internal donor = makeAddr("wallet-gas-donor");
@@ -95,14 +97,22 @@ contract TimeLockMerkleDropH01WalletGasTest is WalletGas, DropFixture {
     }
 
     function test_walletGasClaimInEmptyAndPartlyFilledBitmapWord() public {
+        bytes32[] memory leaves = new bytes32[](2);
+        leaves[0] = _leaf(255, donor);
+        leaves[1] = _leaf(0, donor);
+        TimeLockMerkleDropH01 twin = _deployTwin(MerkleTreeLib.root(leaves), makeAddr("wallet-gas-twin"));
+        bytes memory first = abi.encodeCall(twin.claim, (255, leaves[0], MerkleTreeLib.proof(leaves, 0)));
+        bytes memory second = abi.encodeCall(twin.claim, (0, leaves[1], MerkleTreeLib.proof(leaves, 1)));
+
         vm.warp(UNLOCK_AT);
-        assertSameAtWalletGas(donor, address(drop), abi.encodeCall(drop.claim, (255, MERKLE_ROOT, _noProof())));
-        assertFalse(drop.isClaimed(255));
+        assertSameAtWalletGas(donor, address(twin), first);
+        assertFalse(twin.isClaimed(255));
         vm.prank(donor);
-        drop.claim(255, MERKLE_ROOT, _noProof());
-        assertSameAtWalletGas(donor, address(drop), abi.encodeCall(drop.claim, (0, MERKLE_ROOT, _noProof())));
-        assertTrue(drop.isClaimed(255));
-        assertFalse(drop.isClaimed(0));
+        (bool ok,) = address(twin).call(first);
+        assertTrue(ok);
+        assertSameAtWalletGas(donor, address(twin), second);
+        assertTrue(twin.isClaimed(255));
+        assertFalse(twin.isClaimed(0));
     }
 
     function test_walletGasFundingPreservesEventAndValue() public {
